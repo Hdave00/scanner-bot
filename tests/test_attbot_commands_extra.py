@@ -982,7 +982,7 @@ def test_reminder_modal_on_submit_success(tmp_path, attbot_module, monkeypatch):
             self.value = val
 
     class FakeModal:
-        date = FakeTextInput("2026-12-01 10:00")
+        date = FakeTextInput("2029-12-01 10:00")
         message = FakeTextInput("Test reminder")
         dm = FakeTextInput("no")
         parse_datetime = staticmethod(attbot_module.ReminderModal.parse_datetime)
