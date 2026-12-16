@@ -44,6 +44,7 @@ def get_csv_filename():
 
 # already logged function that removes duplicates
 def already_logged(pseudo_id, message_id):
+
     filename = get_csv_filename()
     if not os.path.isfile(filename):
         return False
@@ -112,6 +113,142 @@ async def on_raw_reaction_add(payload):
         print(f"{member.name} attended event {payload.message_id}")
 -----------------------------------------------------------------------------------------------------------------------------------------------------
 """
+
+# ----- NOTE ----- 
+# This has been "commented out" as it is legacy now (v1.0) This command didn't call the 'scan_apollo_events' function but instead,
+# did everything in one bot command. I mainly did it for prototyping the "reverse engineering" bit and it's kinda useful if you want to have
+# a lightweight embed extraction function built directly into a bot command and not use it anywhere else
+"""
+@bot.tree.command(name="scan_apollo", description="Scan Apollo event embeds and log attendance.")
+@app_commands.describe(limit="Number of messages to scan (default 18, max 100)")
+async def scan_apollo(interaction: discord.Interaction, limit: int = 18):
+
+    required_role = discord.utils.get(interaction.user.roles, name="NCO")
+    if required_role is None:
+        await interaction.response.send_message("You must be an **NCO** to use this command.", ephemeral=True)
+        return
+
+    # initialise scanned and logged as 0
+    scanned = 0
+    logged = 0
+
+    # limit the apollo scans to a max of 100
+    limit = min(limit, 100)
+
+    # Ensure CHANNEL_ID is int or convert
+    # also, if you dont want to hard-code the channel id and instead want to type the channel id as an argument to the command, you can do so
+    target_channel = bot.get_channel(int(CHANNEL_ID))
+    if not target_channel:
+        await interaction.response.send_message("Failed to fetch the announcements channel.")
+        return
+
+    # the thining is "the bot is thinking", which is set to true
+    await interaction.response.defer(thinking=True)
+
+    # NOTE -> here on, we will be focusing on scanning the actual apollo messages
+
+    # for every message in the target channel, with the current limit of how many prior messages to scan, we will check if its a message by apollo first
+    async for msg in target_channel.history(limit=limit):
+        if "Apollo" not in msg.author.name:
+            continue
+        
+        # if it is apollo, increment scanned messages count by 1
+        scanned += 1
+
+        # ---- NOTE ----
+        # the way Apollo does its ✅, ❌ for example is not the actual emoji, that would be :white_check_mark: and :x: . Rather apollo has its own
+        # server side embeds which it displays as those emojis in its default functionality, for attendance of the event as:
+        # :accepted: :declined:
+
+        # NOTE: The "embed" object here, refers to an instance of discord.Embed, which is a class provided by the discord.py library representing 
+        # a rich content "embed" attached to a Discord message. 
+        # Discord allows bots and users to send rich messages containing fields, colors, thumbnails, and descriptions
+
+         
+        A typical Apollo embed could be like:
+                embed.title: "Training Operation - June 17"
+
+                embed.description: "- Cpl C. Hart\n- Pvt M. Doe"
+
+                embed.fields:
+
+                Field 1: Name = "Accepted ✅", Value = "- PFC Jane\n- LCpl Bob"
+
+                Field 2: Name = "Declined ❌", Value = "- Pvt Ray" 
+        
+
+        # then for each embed in the the message embeds, set a list of what embed we want to keep track of ie: here we keep track of attendees and declined
+        # but that goes for literally anything else, using any other of apollo's function, thats why the "/show_apollo_embeds" function exists
+        # So we are looping through all embed objects attached to a single message 'msg'
+        for embed in msg.embeds:
+            attendees = []
+            declined = []
+
+            # then fo each field in the embeds' fields, check for both accepted and declined
+            # embed.fields is a list of named fields in that embed (e.g., "Accepted", "Declined").
+            for field in embed.fields:
+
+                # strip them of their standard apollo format, and appent the plain names to the attendees dict, do the same for declined
+                # parse the .value of each field to extract user names by "normalising" them
+                if "accepted" in field.name.lower():
+                    for line in field.value.split("\n"):
+                        name = line.strip("- ").strip()
+                        if name:
+                            attendees.append(name)
+
+                if "declined" in field.name.lower() or "x" in field.name.lower():
+                    for line in field.value.split("\n"):
+                        name = line.strip("- ").strip()
+                        if name:
+                            declined.append(name)
+
+            # the embed object description, is how the bot parses each description for each line in the description of event but remember:
+            # this condition is outside the field loop, but inside the main msg embed loop so the description embed is here, for this specific use case,
+            # showing the 
+            if embed.description:
+                for line in embed.description.split("\n"):
+                    if line.strip().startswith("-"):
+                        name = line.strip("- ").strip()
+                        if name:
+                            attendees.append(name)
+
+            # debug loop for seeing the exact inner workings of the bot embeds in json like format
+            for embed in msg.embeds:
+                print(embed.to_dict())
+
+            # we then want to get tuples of the names in each of the 2 lists we have so far, and call the normalized_name function on it, 
+            # to well... normalize them using list iteration
+            normalized_declined = [(normalize_name(name), name) for name in declined]
+            normalized_attendees = [(normalize_name(name), name) for name in attendees]
+
+            # append the MAIN list, at global level which is keeping track of mapping the attributes to the id's like we see below
+            event_log.append({
+                "event_id": msg.id,
+                "accepted": normalized_attendees,
+                "declined": normalized_declined
+            })
+
+            # now im "pretty printing" it so i dont want to see ".username_x" but their actual server name like in a milsim server (Pvt M. Cooper)
+            # for every user_id and pretty name in each of the lists ie, "attendees" and "declined", we first want to check if they are already logged
+            # by calling the "already_logged" function with the "pseudo_id" to prevent duplicates, and if thats not the casem we append logged by 1
+            for user_id, pretty in normalized_attendees:
+                pseudo_id = f"{msg.id}-{user_id}"
+                if not already_logged(pseudo_id):
+                    log_attendance(user_id, pretty, msg.id)
+                    logged += 1
+
+            # fore declined we do the same, but we pass the response parameter and check for all declined users
+            for user_id, pretty in normalized_declined:
+                pseudo_id = f"{msg.id}-{user_id}-declined"
+                if not already_logged(pseudo_id):
+                    log_attendance(user_id, pretty, msg.id, response="declined")
+                    logged += 1
+
+    await interaction.followup.send(
+        f"Scanned {scanned} Apollo events, logged {logged} attendees (limit: {limit})."
+    )
+"""
+
 
 
 # This will print embed descriptions so we can see exactly what text is there (for reverse engineering websocket requests of other bots)
